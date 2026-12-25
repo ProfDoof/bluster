@@ -7,7 +7,7 @@ macro_rules! _write_type {
         }
 
         impl Write {
-            pub fn sender(self: Self) -> $event_sender {
+            pub fn sender(self: &Self) -> &$event_sender {
                 match self {
                     Write::WithResponse(event_sender) => event_sender.sender(),
                     Write::WithoutResponse(event_sender) => event_sender,
@@ -20,7 +20,7 @@ macro_rules! _write_type {
         pub struct Write(pub $secure);
 
         impl Write {
-            pub fn sender(self: Self) -> $event_sender {
+            pub fn sender(self: &Self) -> &$event_sender {
                 self.0.sender()
             }
         }
@@ -66,7 +66,7 @@ macro_rules! _properties {
         pub struct Read(pub Secure);
 
         impl Read {
-            pub fn sender(self: Self) -> $event_sender {
+            pub fn sender(self: &Self) -> &$event_sender {
                 self.0.sender()
             }
         }
@@ -86,7 +86,7 @@ macro_rules! _properties {
         }
 
         impl Secure {
-            pub fn sender(self: Self) -> $event_sender {
+            pub fn sender(self: &Self) -> &$event_sender {
                 match self {
                     Secure::Secure(event_sender) => event_sender,
                     Secure::Insecure(event_sender) => event_sender,

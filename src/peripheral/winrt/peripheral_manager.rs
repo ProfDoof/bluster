@@ -3,34 +3,27 @@ use futures::SinkExt;
 use std::collections::HashMap;
 use std::convert::TryInto;
 use std::ops::BitOr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use windows::core::{ComInterface, Error, Interface, Type, GUID, HRESULT, HSTRING};
 use windows::Devices::Bluetooth::{BluetoothAdapter, BluetoothError};
 
 use crate::gatt::characteristic::{Characteristic, Secure, Write};
-use crate::gatt::event::{Event, ReadRequest};
+use crate::gatt::event::{Event, ReadRequest, WriteRequest};
 use crate::gatt::service::Service;
+use crate::peripheral::winrt::error::MyTryFromIntError;
 use crate::peripheral::winrt::guid::WinUuid;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicProperties, GattLocalCharacteristic, GattLocalCharacteristicParameters,
-    GattProtectionLevel, GattReadRequestedEventArgs, GattServiceProvider,
+    GattProtectionLevel, GattReadRequestedEventArgs, GattServiceProvider, GattWriteOption,
     GattWriteRequestedEventArgs,
 };
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
-use windows::Storage::Streams::{Buffer, DataWriter, InMemoryRandomAccessStream};
+use windows::Storage::Streams::{Buffer, DataReader, DataWriter, InMemoryRandomAccessStream};
 use windows::{h, w};
 
 pub(crate) struct PeripheralManager {
     services: HashMap<Uuid, GattServiceProvider>,
-    characteristic_read_handlers: HashMap<
-        (Uuid, Uuid),
-        Arc<TypedEventHandler<GattLocalCharacteristic, GattReadRequestedEventArgs>>,
-    >,
-    characteristic_write_handlers: HashMap<
-        (Uuid, Uuid),
-        Arc<TypedEventHandler<GattLocalCharacteristic, GattWriteRequestedEventArgs>>,
-    >,
 }
 
 struct WriteProtectionLevel(GattProtectionLevel);
@@ -40,8 +33,6 @@ impl PeripheralManager {
     pub(crate) fn new() -> Self {
         Self {
             services: HashMap::new(),
-            characteristic_read_handlers: HashMap::new(),
-            characteristic_write_handlers: HashMap::new(),
         }
     }
 
@@ -102,34 +93,53 @@ impl PeripheralManager {
             let win_characteristic = characteristic_result.Characteristic()?;
 
             if let Some(write) = &characteristic.properties.write {
-                self.characteristic_write_handlers.insert(
-                    (service.uuid, characteristic.uuid),
-                    TypedEventHandler::new(
-                        move |originator: &Option<GattLocalCharacteristic>,
-                              args: &Option<GattWriteRequestedEventArgs>| {
-                            let event_args = args.unwrap();
-                            let characteristic = originator.unwrap();
-                            let mut sender = write.sender().clone();
-                            let (responder, receiver) = oneshot::channel();
-                            if !sender.is_closed() {
-                                let request = tokio::runtime::Handle::current().block_on(event_args.GetRequestAsync()?)?
-                                let offset = request.Offset()?;
-                                let mtu = event_args.Session()?.MaxPduSize()?;
-                                tokio::runtime::Handle::current()
-                                    .block_on(sender.send(Event::ReadRequest(ReadRequest {
-                                        offset: offset.try_into()?,
-                                        response: responder,
-                                        mtu,
-                                    })))
-                                    .into()?;
-                            }
-                            Ok(())
-                        },
-                    ),
-                );
-            }
+                let mut sender = write.sender().clone();
+                let write_requested_handler: TypedEventHandler<
+                    GattLocalCharacteristic,
+                    GattWriteRequestedEventArgs,
+                > = TypedEventHandler::new(
+                    move |originator: &Option<GattLocalCharacteristic>,
+                          args: &Option<GattWriteRequestedEventArgs>|
+                          -> Result<(), Error> {
+                        let handle = tokio::runtime::Handle::current();
+                        let event_args = args.as_ref().unwrap();
+                        let characteristic = originator.as_ref().unwrap();
+                        let (responder, receiver) = oneshot::channel();
+                        if !sender.is_closed() {
+                            let request = handle.block_on(event_args.GetRequestAsync()?)?;
+                            let offset = request.Offset()?;
+                            let mtu = event_args.Session()?.MaxPduSize()?;
 
-            win_characteristic.ReadRequested();
+                            let value = request.Value()?;
+                            let reader = DataReader::FromBuffer(&request.Value()?)?;
+                            let length = value.Length()?;
+                            let mut data = Vec::with_capacity(length as usize);
+                            reader.ReadBytes(&mut data)?;
+
+                            let without_response =
+                                request.Option()? == GattWriteOption::WriteWithoutResponse;
+                            handle
+                                .block_on(sender.send(Event::WriteRequest(WriteRequest {
+                                    data,
+                                    offset: offset.try_into().map_err(MyTryFromIntError)?,
+                                    response: responder,
+                                    without_response,
+                                })))
+                                .map_err(|err| -> crate::Error { err.into() })?;
+                            let request = handle.block_on(event_args.GetRequestAsync()?)?;
+
+                            if let Ok(response) = handle.block_on(receiver) {
+                                if !without_response {
+                                    request.Respond()?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    },
+                );
+
+                win_characteristic.WriteRequested(&write_requested_handler)?;
+            }
         }
 
         Ok(())

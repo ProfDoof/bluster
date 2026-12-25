@@ -2,6 +2,7 @@
 // warnings caused by `ATOMIC_USIZE_INIT` being deprecated
 #![allow(deprecated)]
 
+mod ble;
 mod error;
 pub mod gatt;
 mod peripheral;

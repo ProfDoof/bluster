@@ -39,3 +39,5 @@ pub enum Response {
     InvalidAttributeLength,
     UnlikelyError,
 }
+
+pub enum ProtocolError {}
